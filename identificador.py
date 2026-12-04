@@ -77,3 +77,27 @@ class IdentificadorPersonaje:
         if mejor_score >= self.umbral:
             return mejor_nombre, mejor_score
         return None, mejor_score
+
+
+    def mejores(self, recorte, n=3):
+        """Devuelve [(nombre, score)] de los n personajes más parecidos (sin umbral)."""
+        if recorte is None or not self.referencias:
+            return []
+        if float(np.mean(recorte)) < 5 or float(np.var(recorte)) < 50:
+            return []
+
+        por_personaje = {}
+        cache = {}
+        forma = recorte.shape[:2]
+        for nombre, lista_imgs in self.referencias.items():
+            for ref_bgr in lista_imgs:
+                alto, ancho = ref_bgr.shape[:2]
+                clave = (ancho, alto)
+                if clave not in cache:
+                    cache[clave] = recorte if forma == (alto, ancho) else cv2.resize(
+                        recorte, clave, interpolation=cv2.INTER_LINEAR)
+                res = cv2.matchTemplate(ref_bgr, cache[clave], cv2.TM_CCOEFF_NORMED)
+                score = float(cv2.minMaxLoc(res)[1])
+                if score > por_personaje.get(nombre, -1.0):
+                    por_personaje[nombre] = score
+        return sorted(por_personaje.items(), key=lambda p: p[1], reverse=True)[:n]

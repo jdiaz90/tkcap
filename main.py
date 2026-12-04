@@ -1,5 +1,5 @@
 
-import os, sys
+import os, sys, time
 import cv2
 from concurrent.futures import ThreadPoolExecutor
 import threading
@@ -13,34 +13,23 @@ from utils import (
 from config_loader import cargar_config
 from identificador import IdentificadorPersonaje
 from video_io import obtener_capitulos, extraer_frame, recortar, recortar_imagen
-from ui import seleccionar_carpeta
+from ventana_inicio import pedir_configuracion
 from interfaz_alias import lanzar_interfaz
+from ventana_progreso import VentanaProgreso
 
 log = setup_logger()
 lock_ui = threading.Lock()
 
-# === MENÚ DE JUEGO ===
+# === INICIO: JUEGO Y CARPETAS ===
 config_dir = "config"
-juegos_disponibles = [
-    d for d in os.listdir(config_dir)
-    if os.path.isdir(os.path.join(config_dir, d))
-]
-
-if not juegos_disponibles:
-    log.error(f"No hay perfiles en '{config_dir}'")
+seleccion = pedir_configuracion(config_dir)
+if seleccion is None:
+    log.error("Inicio cancelado.")
     sys.exit(1)
 
-print("=== Selecciona juego ===")
-for idx, nombre in enumerate(juegos_disponibles, 1):
-    print(f"{idx}. {nombre}")
-
-opcion = input("Número de juego: ").strip()
-
-try:
-    JUEGO = juegos_disponibles[int(opcion) - 1]
-except (ValueError, IndexError):
-    log.error("Selección inválida.")
-    sys.exit(1)
+JUEGO = seleccion["juego"]
+CARPETA_VIDEOS = seleccion["videos"]
+CARPETA_RESULTADOS = seleccion["resultados"]
 
 # === CARGA DE CONFIGURACIÓN Y MODO ===
 RUTA_PERFIL = os.path.join(config_dir, JUEGO)
@@ -53,14 +42,6 @@ OFFSET_SEGUNDOS = float(CFG["offset_segundos"])
 CARPETA_REF = os.path.join(RUTA_PERFIL, "personajes_ref")
 
 identificador = IdentificadorPersonaje(CARPETA_REF, umbral=0.75)
-
-# === SELECCIÓN DE CARPETAS ===
-CARPETA_VIDEOS = seleccionar_carpeta("Selecciona la carpeta de vídeos")
-CARPETA_RESULTADOS = seleccionar_carpeta("Selecciona la carpeta de resultados")
-
-if not CARPETA_VIDEOS or not CARPETA_RESULTADOS:
-    log.error("Carpetas no seleccionadas.")
-    sys.exit(1)
 
 
 # === IDENTIFICAR PERSONAJE ===
@@ -371,6 +352,15 @@ def procesar_video(video_path):
             for idx, st in enumerate(capitulos, start=1)
         ]
 
+        total_caps = len(futures)
+        while True:
+            hechos = sum(1 for f in futures if f.done())
+            progreso.auto(hechos, total_caps)
+            progreso.refrescar()
+            if hechos == total_caps:
+                break
+            time.sleep(0.05)
+
         for f in futures:
             res = f.result()
 
@@ -386,11 +376,16 @@ def procesar_video(video_path):
         len(pendientes_manuales)
     )
 
+    progreso.fin_auto(
+        len(capitulos), len(resultados), len(pendientes_manuales)
+    )
+
     # --- BLOQUE DE REVISIÓN MANUAL ---
-    for (
+    for orden, (
         idx, start_time, frame_path, nombre_base,
         video_path, nombres_previos
-    ) in pendientes_manuales:
+    ) in enumerate(pendientes_manuales, start=1):
+        progreso.revision(orden, len(pendientes_manuales), idx)
 
         mmss = a_mmss(start_time)
 
@@ -417,9 +412,9 @@ def procesar_video(video_path):
             ]
 
             nombres = dict(nombres_previos)
-            fallos_ya_comprobados = (
-                {clave for clave, _ in claves} - set(nombres)
-            )
+            # Se vuelve a identificar con el banco actual: puede incluir
+            # referencias guardadas en capítulos revisados antes.
+            fallos_ya_comprobados = set()
             especial = None
 
             while True:
@@ -537,7 +532,9 @@ def procesar_video(video_path):
             # --- MODO 2P ---
             claves = ("izquierda", "derecha")
             nombres = dict(nombres_previos)
-            fallos_ya_comprobados = set(claves) - set(nombres)
+            # Se vuelve a identificar con el banco actual: puede incluir
+            # referencias guardadas en capítulos revisados antes.
+            fallos_ya_comprobados = set()
             especial = None
 
             while True:
@@ -672,12 +669,19 @@ if __name__ == "__main__":
         log.error("No se han encontrado vídeos.")
         sys.exit(1)
 
-    for video_path in video_files:
+    progreso = VentanaProgreso(len(video_files))
+
+    for indice_video, video_path in enumerate(video_files, start=1):
+        if progreso.cancelado:
+            log.warning("Proceso detenido por el usuario.")
+            break
+
         nombre_base = os.path.splitext(
             os.path.basename(video_path)
         )[0]
 
         log.info(f"=== Comenzando vídeo: {nombre_base} ===")
+        progreso.iniciar_video(indice_video, nombre_base)
 
         salida = procesar_video(video_path)
 
@@ -697,3 +701,7 @@ if __name__ == "__main__":
             log.warning(
                 f"No se generaron resultados para {nombre_base}"
             )
+
+        progreso.video_terminado(len(salida) if salida else 0)
+
+    progreso.finalizar()
